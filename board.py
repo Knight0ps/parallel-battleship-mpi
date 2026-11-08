@@ -2,7 +2,7 @@
 
 from array import array
 import random
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from protocol import (
     BOARD_CELLS,
@@ -10,6 +10,10 @@ from protocol import (
     CANONICAL_SHIP_LENGTHS,
     CELL_EMPTY,
     CELL_HIT,
+    NUM_SHIPS,
+    SHIP_COUNT_BY_LENGTH,
+    TOTAL_SHIP_CELLS,
+    cell_coords,
     cell_index,
 )
 
@@ -119,3 +123,60 @@ def format_board(board: array, header: str, is_enemy_view: bool = False) -> str:
         ]
         lines.append(f"{row:2d} |" + " ".join(row_cells))
     return "\n".join(lines)
+
+
+def validate_board(board: array) -> Tuple[bool, str, array]:
+    """Validate ship counts, straight-line contiguity, and 41-cell total on a 1D board."""
+    empty_lengths = array("i", [0] * NUM_SHIPS)
+    if len(board) != BOARD_CELLS:
+        return False, f"expected {BOARD_CELLS} cells, got {len(board)}", empty_lengths
+
+    counts = array("i", [0] * NUM_SHIPS)
+    min_rows = array("i", [BOARD_SIDE] * NUM_SHIPS)
+    max_rows = array("i", [-1] * NUM_SHIPS)
+    min_cols = array("i", [BOARD_SIDE] * NUM_SHIPS)
+    max_cols = array("i", [-1] * NUM_SHIPS)
+    occupied = 0
+
+    for idx in range(BOARD_CELLS):
+        val = board[idx]
+        if val < 0 or val > NUM_SHIPS:
+            return False, f"cell {idx} has out-of-range value {val}", empty_lengths
+        if val == CELL_EMPTY:
+            continue
+
+        occupied += 1
+        slot = val - 1
+        row, col = cell_coords(idx)
+        counts[slot] += 1
+        if row < min_rows[slot]:
+            min_rows[slot] = row
+        if row > max_rows[slot]:
+            max_rows[slot] = row
+        if col < min_cols[slot]:
+            min_cols[slot] = col
+        if col > max_cols[slot]:
+            max_cols[slot] = col
+
+    if occupied != TOTAL_SHIP_CELLS:
+        return False, f"expected {TOTAL_SHIP_CELLS} occupied cells, got {occupied}", empty_lengths
+
+    histogram: Dict[int, int] = {}
+    for slot in range(NUM_SHIPS):
+        length = counts[slot]
+        if length == 0:
+            return False, f"ship {slot + 1} is missing", empty_lengths
+
+        row_span = max_rows[slot] - min_rows[slot] + 1
+        col_span = max_cols[slot] - min_cols[slot] + 1
+        is_horiz = row_span == 1 and col_span == length
+        is_vert = col_span == 1 and row_span == length
+        if not (is_horiz or is_vert):
+            return False, f"ship {slot + 1} is not a contiguous straight line", empty_lengths
+
+        histogram[length] = histogram.get(length, 0) + 1
+
+    if histogram != SHIP_COUNT_BY_LENGTH:
+        return False, f"invalid ship length counts {histogram}", empty_lengths
+
+    return True, "ok", counts
