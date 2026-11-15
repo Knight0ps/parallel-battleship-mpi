@@ -2,7 +2,7 @@
 
 from array import array
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from mpi4py import MPI
 
 from board import new_board, validate_board
@@ -26,6 +26,7 @@ from protocol import (
     TAG_SHOT,
     TAG_START,
     cell_coords,
+    match_id_for_rank,
     match_players,
 )
 
@@ -200,27 +201,49 @@ def _handle_shot(comm: MPI.Comm, match: MatchState, shooter: int, shot_idx: int,
         match.turn_rank = defender_rank
 
 
-def run_referee(comm: MPI.Comm, quiet: bool = False) -> float:
+def _print_summary(matches: List[MatchState], elapsed: float) -> None:
+    print("\n[Referee] Match Summary", flush=True)
+    for match in matches:
+        r0, r1 = match.ranks
+        s0, s1 = match.slots[r0], match.slots[r1]
+        winner_text = f"Rank {match.winner_rank}" if match.winner_rank > 0 else "None (disqualified)"
+        print(
+            f"  Match {match.match_idx + 1} ({match.banner}) | Winner: {winner_text} | "
+            f"Turns: {match.turn_number} | "
+            f"Rank {r0}: {s0.hits_landed}/{s0.shots_fired} hits | "
+            f"Rank {r1}: {s1.hits_landed}/{s1.shots_fired} hits",
+            flush=True,
+        )
+    print(f"[Referee] Elapsed wall time: {elapsed:.6f} s", flush=True)
+
+
+def run_referee(comm: MPI.Comm, num_matches: int = 2, quiet: bool = False) -> float:
     start_time = MPI.Wtime()
-    match = _build_match(0)
+    matches = [_build_match(idx) for idx in range(num_matches)]
+    expected_acks = 2 * num_matches
+    total_acks = 0
+    max_player_rank = 2 * num_matches
+
     rx_buf = array("i", [0] * BOARD_CELLS)
     status = MPI.Status()
 
-    while match.end_acks < 2:
+    while total_acks < expected_acks:
         comm.Recv([rx_buf, MPI.INT], source=MPI.ANY_SOURCE, tag=MPI.ANY_TAG, status=status)
         sender = status.Get_source()
         tag = status.Get_tag()
-        if sender not in match.slots:
+        if not 1 <= sender <= max_player_rank:
             continue
 
+        match = matches[match_id_for_rank(sender)]
         if tag == TAG_BOARD:
             _handle_board(comm, match, sender, rx_buf, quiet)
         elif tag == TAG_SHOT:
             _handle_shot(comm, match, sender, rx_buf[0], quiet)
         elif tag == TAG_END_ACK:
             match.end_acks += 1
+            total_acks += 1
 
     elapsed = MPI.Wtime() - start_time
     if not quiet:
-        print(f"[Referee] Elapsed wall time: {elapsed:.6f} s", flush=True)
+        _print_summary(matches, elapsed)
     return elapsed

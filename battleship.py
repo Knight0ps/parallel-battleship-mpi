@@ -22,14 +22,16 @@ def main() -> int:
     rank = comm.Get_rank()
     size = comm.Get_size()
 
-    if size != 3:
+    if size != 5:
         if rank == REFEREE_RANK:
-            sys.stderr.write(f"Error: expected 3 MPI processes (1 referee + 2 players), got {size}.\n")
+            sys.stderr.write(
+                f"Error: expected 5 MPI processes (1 referee + 4 players across 2 matches), got {size}.\n"
+            )
         return 1
 
     args = parse_args()
     if rank == REFEREE_RANK:
-        run_referee(comm, quiet=args.quiet)
+        run_referee(comm, num_matches=2, quiet=args.quiet)
     else:
         run_player(comm, rank, base_seed=args.seed, board_dir=args.board_dir)
     return 0
