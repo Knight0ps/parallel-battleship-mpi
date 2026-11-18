@@ -1,4 +1,4 @@
-"""Player process managing private 1D board state and turn-based shot exchange."""
+"""Player process managing private 1D board state and non-blocking shot I/O."""
 
 from array import array
 import os
@@ -7,11 +7,19 @@ import time
 from typing import Optional
 from mpi4py import MPI
 
-from board import ENEMY_HIT, ENEMY_MISS, ENEMY_UNKNOWN, generate_random_board, load_board_file, new_board
+from board import (
+    ENEMY_HIT,
+    ENEMY_MISS,
+    ENEMY_UNKNOWN,
+    generate_random_board,
+    load_board_file,
+    new_board,
+)
 from protocol import (
     ACK_ACCEPTED,
     BOARD_CELLS,
     CELL_HIT,
+    INVALID_RESULT_CODES,
     MAX_VIOLATIONS,
     REFEREE_RANK,
     RES_GAME_OVER,
@@ -24,14 +32,13 @@ from protocol import (
     TAG_END_ACK,
     TAG_RESULT,
     TAG_SHOT,
-    TAG_START,
 )
+from strategy import RandomShotSelector
 
 
 def _make_rng(rank: int, base_seed: Optional[int]) -> random.Random:
     if base_seed is not None:
         return random.Random(base_seed + rank * 7919)
-    # Mix wall clock, process rank, and PID so concurrent ranks never share a seed.
     seed = (int(time.time() * 1000) ^ (rank * 2654435761) ^ os.getpid()) & 0xFFFFFFFF
     return random.Random(seed)
 
@@ -63,11 +70,6 @@ def _submit_board(
     return None
 
 
-def _pick_unshot(enemy_board: array, rng: random.Random) -> int:
-    candidates = [idx for idx in range(BOARD_CELLS) if enemy_board[idx] == ENEMY_UNKNOWN]
-    return rng.choice(candidates)
-
-
 def run_player(
     comm: MPI.Comm,
     rank: int,
@@ -77,36 +79,68 @@ def run_player(
     rng = _make_rng(rank, base_seed)
     own_board = _submit_board(comm, rank, rng, board_dir)
     enemy_board = new_board(ENEMY_UNKNOWN)
+    selector = RandomShotSelector(rng)
 
     ctrl_buf = array("i", [0, 0, 0, 0])
     status = MPI.Status()
     comm.Recv([ctrl_buf, MPI.INT], source=REFEREE_RANK, tag=MPI.ANY_TAG, status=status)
 
-    if status.Get_tag() == TAG_END:
+    if status.Get_tag() == TAG_END or own_board is None:
         end_ack = array("i", [rank])
         comm.Send([end_ack, MPI.INT], dest=REFEREE_RANK, tag=TAG_END_ACK)
         return
 
     my_turn = ctrl_buf[0] == 1
     shot_buf = array("i", [0])
+    next_shot: Optional[int] = selector.select_shot(enemy_board) if my_turn else None
+    speculative_next: Optional[int] = None
+    shot_in_flight = False
 
     while True:
-        if my_turn:
-            shot_buf[0] = _pick_unshot(enemy_board, rng)
-            comm.Send([shot_buf, MPI.INT], dest=REFEREE_RANK, tag=TAG_SHOT)
+        # Post non-blocking receive prior to Isend so incoming replies never stall.
+        recv_req = comm.Irecv([ctrl_buf, MPI.INT], source=REFEREE_RANK, tag=MPI.ANY_TAG)
+        send_req: Optional[MPI.Request] = None
 
-        comm.Recv([ctrl_buf, MPI.INT], source=REFEREE_RANK, tag=MPI.ANY_TAG, status=status)
+        if my_turn and not shot_in_flight:
+            if next_shot is None:
+                next_shot = selector.select_shot(enemy_board)
+            if next_shot is not None:
+                shot_buf[0] = next_shot
+                send_req = comm.Isend([shot_buf, MPI.INT], dest=REFEREE_RANK, tag=TAG_SHOT)
+                shot_in_flight = True
+                # Overlap communication latency with speculative next-shot selection.
+                speculative_next = selector.select_shot(enemy_board, pending_idx=shot_buf[0])
+        elif not my_turn and next_shot is None:
+            # Overlap defender wait window with next-turn target calculation.
+            next_shot = selector.select_shot(enemy_board)
+
+        if send_req is not None:
+            send_req.Wait()
+        recv_req.Wait(status)
+
         tag = status.Get_tag()
         if tag == TAG_END:
             break
 
         if tag == TAG_RESULT:
             shooter, idx, code, _ = ctrl_buf
+            if code in INVALID_RESULT_CODES:
+                if shooter == rank:
+                    shot_in_flight = False
+                    next_shot = None
+                continue
+
             if shooter == rank:
+                shot_in_flight = False
                 if code == RES_MISS:
                     enemy_board[idx] = ENEMY_MISS
-                elif code in (RES_HIT, RES_SUNK, RES_GAME_OVER):
+                    selector.on_result(idx, code)
+                    next_shot = speculative_next
+                else:
                     enemy_board[idx] = ENEMY_HIT
+                    selector.on_result(idx, code)
+                    next_shot = None
+                speculative_next = None
                 my_turn = False
             else:
                 if code in (RES_HIT, RES_SUNK, RES_GAME_OVER) and 0 <= idx < BOARD_CELLS:
