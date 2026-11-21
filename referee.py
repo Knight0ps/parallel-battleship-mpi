@@ -2,7 +2,7 @@
 
 from array import array
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Tuple
 from mpi4py import MPI
 
 from board import new_board, validate_board
@@ -16,6 +16,9 @@ from protocol import (
     RES_GAME_OVER,
     RES_HIT,
     RES_MISS,
+    RES_OUT_OF_RANGE,
+    RES_OUT_OF_TURN,
+    RES_REPEAT_CELL,
     RES_SUNK,
     SHIP_NAME_BY_LENGTH,
     TAG_BOARD,
@@ -35,12 +38,14 @@ from protocol import (
 class PlayerSlot:
     rank: int
     board: array = field(default_factory=new_board)
+    targeted: array = field(default_factory=new_board)
     ship_lengths: array = field(default_factory=lambda: array("i", [0] * NUM_SHIPS))
     remaining: array = field(default_factory=lambda: array("i", [0] * NUM_SHIPS))
     ships_afloat: int = 0
     board_ready: bool = False
     disqualified: bool = False
     board_strikes: int = 0
+    shot_strikes: int = 0
     shots_fired: int = 0
     hits_landed: int = 0
 
@@ -48,7 +53,7 @@ class PlayerSlot:
 @dataclass
 class MatchState:
     match_idx: int
-    ranks: tuple
+    ranks: Tuple[int, int]
     banner: str
     slots: Dict[int, PlayerSlot]
     phase: str = "PLACEMENT"
@@ -58,7 +63,7 @@ class MatchState:
     end_acks: int = 0
 
 
-def _build_match(match_idx: int) -> MatchState:
+def build_match(match_idx: int) -> MatchState:
     r0, r1, banner = match_players(match_idx)
     slots = {r0: PlayerSlot(rank=r0), r1: PlayerSlot(rank=r1)}
     return MatchState(match_idx=match_idx, ranks=(r0, r1), banner=banner, slots=slots)
@@ -121,6 +126,7 @@ def _handle_board(comm: MPI.Comm, match: MatchState, sender: int, incoming: arra
     ok, reason, lengths = validate_board(incoming)
     if ok:
         slot.board = array("i", incoming)
+        slot.targeted = new_board()
         slot.ship_lengths = array("i", lengths)
         slot.remaining = array("i", lengths)
         slot.ships_afloat = NUM_SHIPS
@@ -142,63 +148,85 @@ def _handle_board(comm: MPI.Comm, match: MatchState, sender: int, incoming: arra
         _maybe_advance_after_placement(comm, match, quiet)
 
 
-def _handle_shot(comm: MPI.Comm, match: MatchState, shooter: int, shot_idx: int, quiet: bool) -> None:
-    if match.phase != "PLAY" or shooter != match.turn_rank:
-        return
-    if not 0 <= shot_idx < BOARD_CELLS:
-        return
-
+def evaluate_shot(match: MatchState, shooter: int, shot_idx: int) -> Tuple[int, str, int, bool]:
+    """Validate and apply one shot against match state; returns (code, label, ships_left, forfeited)."""
     r0, r1 = match.ranks
     defender_rank = r1 if shooter == r0 else r0
     shooter_slot = match.slots[shooter]
     defender_slot = match.slots[defender_rank]
 
-    cell_val = defender_slot.board[shot_idx]
-    if cell_val == CELL_HIT:
-        return
+    if shooter != match.turn_rank:
+        shooter_slot.shot_strikes += 1
+        forfeited = shooter_slot.shot_strikes >= MAX_VIOLATIONS
+        label = f"INVALID (out of turn {shooter_slot.shot_strikes}/{MAX_VIOLATIONS})"
+        return RES_OUT_OF_TURN, label, defender_slot.ships_afloat, forfeited
 
+    if not 0 <= shot_idx < BOARD_CELLS:
+        shooter_slot.shot_strikes += 1
+        forfeited = shooter_slot.shot_strikes >= MAX_VIOLATIONS
+        label = f"INVALID (index out of range {shooter_slot.shot_strikes}/{MAX_VIOLATIONS})"
+        return RES_OUT_OF_RANGE, label, defender_slot.ships_afloat, forfeited
+
+    if defender_slot.targeted[shot_idx] != 0:
+        shooter_slot.shot_strikes += 1
+        forfeited = shooter_slot.shot_strikes >= MAX_VIOLATIONS
+        label = f"INVALID (duplicate cell {shooter_slot.shot_strikes}/{MAX_VIOLATIONS})"
+        return RES_REPEAT_CELL, label, defender_slot.ships_afloat, forfeited
+
+    defender_slot.targeted[shot_idx] = 1
     match.turn_number += 1
     shooter_slot.shots_fired += 1
-    sunk_name: Optional[str] = None
+    cell_val = defender_slot.board[shot_idx]
 
     if cell_val == 0:
-        code = RES_MISS
-        outcome = "MISS"
-    else:
-        ship_slot = cell_val - 1
-        defender_slot.board[shot_idx] = CELL_HIT
-        defender_slot.remaining[ship_slot] -= 1
-        shooter_slot.hits_landed += 1
-        if defender_slot.remaining[ship_slot] == 0:
-            defender_slot.ships_afloat -= 1
-            sunk_name = SHIP_NAME_BY_LENGTH[defender_slot.ship_lengths[ship_slot]]
-            if defender_slot.ships_afloat == 0:
-                code = RES_GAME_OVER
-                outcome = f"HIT, {sunk_name} sunk"
-            else:
-                code = RES_SUNK
-                outcome = f"HIT, {sunk_name} sunk"
-        else:
-            code = RES_HIT
-            outcome = "HIT"
+        match.turn_rank = defender_rank
+        return RES_MISS, "MISS", defender_slot.ships_afloat, False
+
+    ship_slot = cell_val - 1
+    defender_slot.board[shot_idx] = CELL_HIT
+    defender_slot.remaining[ship_slot] -= 1
+    shooter_slot.hits_landed += 1
+
+    if defender_slot.remaining[ship_slot] == 0:
+        defender_slot.ships_afloat -= 1
+        sunk_name = SHIP_NAME_BY_LENGTH[defender_slot.ship_lengths[ship_slot]]
+        if defender_slot.ships_afloat == 0:
+            return RES_GAME_OVER, f"HIT, {sunk_name} sunk", 0, False
+        match.turn_rank = defender_rank
+        return RES_SUNK, f"HIT, {sunk_name} sunk", defender_slot.ships_afloat, False
+
+    match.turn_rank = defender_rank
+    return RES_HIT, "HIT", defender_slot.ships_afloat, False
+
+
+def _handle_shot(comm: MPI.Comm, match: MatchState, shooter: int, shot_idx: int, quiet: bool) -> None:
+    if match.phase != "PLAY":
+        return
+
+    r0, r1 = match.ranks
+    opponent_rank = r1 if shooter == r0 else r0
+    code, outcome, afloat, forfeited = evaluate_shot(match, shooter, shot_idx)
 
     if not quiet:
-        row, col = cell_coords(shot_idx)
-        coord = f"({row},{col})"
+        if 0 <= shot_idx < BOARD_CELLS:
+            row, col = cell_coords(shot_idx)
+            coord = f"({row},{col})"
+        else:
+            coord = f"({shot_idx})"
         print(
             f"[Referee] Match {match.match_idx + 1} ({match.banner}) | "
             f"Turn {match.turn_number} | Rank {shooter} -> {coord:<7} : {outcome}",
             flush=True,
         )
 
-    res_pkt = array("i", [shooter, shot_idx, code, defender_slot.ships_afloat])
+    res_pkt = array("i", [shooter, shot_idx, code, afloat])
     for rank in match.ranks:
         comm.Send([res_pkt, MPI.INT], dest=rank, tag=TAG_RESULT)
 
     if code == RES_GAME_OVER:
         _finish_match(comm, match, winner_rank=shooter, quiet=quiet)
-    else:
-        match.turn_rank = defender_rank
+    elif forfeited:
+        _finish_match(comm, match, winner_rank=opponent_rank, quiet=quiet)
 
 
 def _print_summary(matches: List[MatchState], elapsed: float) -> None:
@@ -219,7 +247,7 @@ def _print_summary(matches: List[MatchState], elapsed: float) -> None:
 
 def run_referee(comm: MPI.Comm, num_matches: int = 2, quiet: bool = False) -> float:
     start_time = MPI.Wtime()
-    matches = [_build_match(idx) for idx in range(num_matches)]
+    matches = [build_match(idx) for idx in range(num_matches)]
     expected_acks = 2 * num_matches
     total_acks = 0
     max_player_rank = 2 * num_matches

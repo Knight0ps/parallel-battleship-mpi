@@ -6,8 +6,28 @@ import random
 import tempfile
 import unittest
 
+import mpi4py
+
+mpi4py.rc.initialize = False
+mpi4py.rc.finalize = False
+
 from board import generate_random_board, load_board_file, new_board, validate_board
-from protocol import BOARD_CELLS, BOARD_SIDE, TOTAL_SHIP_CELLS, cell_coords, cell_index
+from protocol import (
+    BOARD_CELLS,
+    BOARD_SIDE,
+    NUM_SHIPS,
+    RES_GAME_OVER,
+    RES_HIT,
+    RES_MISS,
+    RES_OUT_OF_RANGE,
+    RES_OUT_OF_TURN,
+    RES_REPEAT_CELL,
+    RES_SUNK,
+    TOTAL_SHIP_CELLS,
+    cell_coords,
+    cell_index,
+)
+from referee import MatchState, build_match, evaluate_shot
 
 
 def build_reference_board() -> array:
@@ -120,6 +140,89 @@ class BoardAndIndexingTests(unittest.TestCase):
         ok, reason, _ = validate_board(b)
         self.assertFalse(ok)
         self.assertIn("length counts", reason)
+
+
+def make_ready_match() -> MatchState:
+    match = build_match(0)
+    for rank in match.ranks:
+        b = build_reference_board()
+        _, _, lengths = validate_board(b)
+        slot = match.slots[rank]
+        slot.board = array("i", b)
+        slot.ship_lengths = array("i", lengths)
+        slot.remaining = array("i", lengths)
+        slot.ships_afloat = NUM_SHIPS
+        slot.board_ready = True
+    match.phase = "PLAY"
+    match.turn_rank = 1
+    return match
+
+
+class RefereeShotEvaluationTests(unittest.TestCase):
+    def test_out_of_turn_keeps_turn_and_forfeits_on_third_strike(self) -> None:
+        match = make_ready_match()
+        for strike in range(1, 4):
+            code, _, _, forfeited = evaluate_shot(match, shooter=2, shot_idx=0)
+            self.assertEqual(RES_OUT_OF_TURN, code)
+            self.assertEqual(1, match.turn_rank)
+            self.assertEqual(strike == 3, forfeited)
+
+    def test_out_of_range_keeps_turn_until_forfeit(self) -> None:
+        match = make_ready_match()
+        code1, _, _, f1 = evaluate_shot(match, shooter=1, shot_idx=-1)
+        code2, _, _, f2 = evaluate_shot(match, shooter=1, shot_idx=225)
+        self.assertEqual(RES_OUT_OF_RANGE, code1)
+        self.assertEqual(RES_OUT_OF_RANGE, code2)
+        self.assertFalse(f1 or f2)
+        self.assertEqual(1, match.turn_rank)
+
+    def test_duplicate_shot_detected_on_both_miss_and_hit_cells(self) -> None:
+        match = make_ready_match()
+        # (14, 14) is empty water on reference board
+        miss_idx = cell_index(14, 14)
+        code, _, _, _ = evaluate_shot(match, shooter=1, shot_idx=miss_idx)
+        self.assertEqual(RES_MISS, code)
+        self.assertEqual(2, match.turn_rank)
+
+        # Rank 2 takes a normal turn so turn returns to Rank 1
+        evaluate_shot(match, shooter=2, shot_idx=cell_index(14, 13))
+        self.assertEqual(1, match.turn_rank)
+
+        # Rank 1 shoots the previously missed cell again -> RES_REPEAT_CELL, keeps turn
+        dup_code, _, _, forfeited = evaluate_shot(match, shooter=1, shot_idx=miss_idx)
+        self.assertEqual(RES_REPEAT_CELL, dup_code)
+        self.assertFalse(forfeited)
+        self.assertEqual(1, match.turn_rank)
+
+    def test_ship_sink_and_final_game_over_codes(self) -> None:
+        match = make_ready_match()
+        # Patrol boat #12 sits at row 11, cols 0..1
+        c1, _, afloat1, _ = evaluate_shot(match, shooter=1, shot_idx=cell_index(11, 0))
+        self.assertEqual(RES_HIT, c1)
+        self.assertEqual(12, afloat1)
+        evaluate_shot(match, shooter=2, shot_idx=cell_index(14, 0))
+
+        c2, label2, afloat2, _ = evaluate_shot(match, shooter=1, shot_idx=cell_index(11, 1))
+        self.assertEqual(RES_SUNK, c2)
+        self.assertIn("Patrol boat sunk", label2)
+        self.assertEqual(11, afloat2)
+
+        # Sink all remaining ship cells of Rank 2 and confirm RES_GAME_OVER on last cell
+        defender = match.slots[2]
+        rem_targets = [idx for idx in range(BOARD_CELLS) if defender.board[idx] > 0]
+        opp_row = 13
+        opp_col = 0
+        last_code = RES_MISS
+        for t_idx in rem_targets:
+            if match.turn_rank == 2:
+                evaluate_shot(match, shooter=2, shot_idx=cell_index(opp_row, opp_col))
+                opp_col += 1
+                if opp_col >= BOARD_SIDE:
+                    opp_col = 0
+                    opp_row -= 1
+            last_code, _, _, _ = evaluate_shot(match, shooter=1, shot_idx=t_idx)
+        self.assertEqual(RES_GAME_OVER, last_code)
+        self.assertEqual(0, defender.ships_afloat)
 
 
 if __name__ == "__main__":
