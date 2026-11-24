@@ -11,7 +11,7 @@ import mpi4py
 mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False
 
-from board import generate_random_board, load_board_file, new_board, validate_board
+from board import ENEMY_HIT, ENEMY_MISS, ENEMY_UNKNOWN, generate_random_board, load_board_file, new_board, validate_board
 from protocol import (
     BOARD_CELLS,
     BOARD_SIDE,
@@ -28,6 +28,7 @@ from protocol import (
     cell_index,
 )
 from referee import MatchState, build_match, evaluate_shot
+from strategy import HuntTargetSelector, RandomShotSelector, orthogonal_neighbors
 
 
 def build_reference_board() -> array:
@@ -223,6 +224,83 @@ class RefereeShotEvaluationTests(unittest.TestCase):
             last_code, _, _, _ = evaluate_shot(match, shooter=1, shot_idx=t_idx)
         self.assertEqual(RES_GAME_OVER, last_code)
         self.assertEqual(0, defender.ships_afloat)
+
+
+class StrategyEdgeAndTargetTests(unittest.TestCase):
+    def test_left_edge_hit_does_not_wrap_to_previous_row(self) -> None:
+        left_idx = cell_index(3, 0)  # flat index 45; index 44 is (2, 14)
+        nbrs = orthogonal_neighbors(left_idx)
+        self.assertNotIn(44, nbrs)
+        self.assertCountEqual([cell_index(2, 0), cell_index(4, 0), cell_index(3, 1)], nbrs)
+
+        enemy = new_board(ENEMY_UNKNOWN)
+        enemy[left_idx] = ENEMY_HIT
+        # Block legitimate up, down, right neighbors so only wrapped 44 would remain if buggy
+        enemy[cell_index(2, 0)] = ENEMY_MISS
+        enemy[cell_index(4, 0)] = ENEMY_MISS
+        enemy[cell_index(3, 1)] = ENEMY_MISS
+
+        sel = HuntTargetSelector(random.Random(7))
+        sel.on_result(left_idx, RES_HIT)
+        choice = sel.select_shot(enemy)
+        self.assertIsNotNone(choice)
+        self.assertNotEqual(44, choice)
+
+    def test_right_edge_hit_does_not_wrap_to_next_row(self) -> None:
+        right_idx = cell_index(3, 14)  # flat index 59; index 60 is (4, 0)
+        nbrs = orthogonal_neighbors(right_idx)
+        self.assertNotIn(60, nbrs)
+        self.assertCountEqual([cell_index(2, 14), cell_index(4, 14), cell_index(3, 13)], nbrs)
+
+    def test_sinking_ship_clears_active_cluster(self) -> None:
+        sel = HuntTargetSelector(random.Random(9))
+        enemy = new_board(ENEMY_UNKNOWN)
+        h1 = cell_index(6, 6)
+        h2 = cell_index(6, 7)
+        enemy[h1] = ENEMY_HIT
+        sel.on_result(h1, RES_HIT)
+        self.assertIn(sel.select_shot(enemy), orthogonal_neighbors(h1))
+
+        enemy[h2] = ENEMY_HIT
+        sel.on_result(h2, RES_SUNK)
+        # After sink, active target queue is cleared
+        self.assertEqual([], sel._active_hits)
+
+    def test_hunt_target_uses_fewer_shots_than_random(self) -> None:
+        def simulate_solo(selector_cls) -> float:
+            total_turns = 0
+            trials = 10
+            for seed in range(trials):
+                target_board = generate_random_board(random.Random(100 + seed))
+                _, _, lengths = validate_board(target_board)
+                rem = array("i", lengths)
+                afloat = NUM_SHIPS
+                enemy = new_board(ENEMY_UNKNOWN)
+                sel = selector_cls(random.Random(500 + seed))
+                shots = 0
+                while afloat > 0:
+                    idx = sel.select_shot(enemy)
+                    self.assertIsNotNone(idx)
+                    shots += 1
+                    val = target_board[idx]
+                    if val == 0:
+                        enemy[idx] = ENEMY_MISS
+                        sel.on_result(idx, RES_MISS)
+                    else:
+                        enemy[idx] = ENEMY_HIT
+                        rem[val - 1] -= 1
+                        if rem[val - 1] == 0:
+                            afloat -= 1
+                            code = RES_GAME_OVER if afloat == 0 else RES_SUNK
+                        else:
+                            code = RES_HIT
+                        sel.on_result(idx, code)
+                total_turns += shots
+            return total_turns / trials
+
+        avg_hunt = simulate_solo(HuntTargetSelector)
+        avg_rand = simulate_solo(RandomShotSelector)
+        self.assertLess(avg_hunt, avg_rand - 40.0)
 
 
 if __name__ == "__main__":
