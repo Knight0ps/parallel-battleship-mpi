@@ -13,6 +13,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MPI Battleship with central referee.")
     parser.add_argument("--seed", type=int, default=None, help="Base PRNG seed for reproducible runs.")
     parser.add_argument("--board-dir", type=str, default=None, help="Directory with player_<rank>.txt boards.")
+    parser.add_argument(
+        "--strategy",
+        choices=("hunt", "random"),
+        default="hunt",
+        help="Player target selection policy.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress per-turn referee output.")
     return parser.parse_args()
 
@@ -33,7 +39,13 @@ def main() -> int:
     if rank == REFEREE_RANK:
         run_referee(comm, num_matches=2, quiet=args.quiet)
     else:
-        run_player(comm, rank, base_seed=args.seed, board_dir=args.board_dir)
+        run_player(
+            comm,
+            rank,
+            base_seed=args.seed,
+            board_dir=args.board_dir,
+            strategy_name=args.strategy,
+        )
     return 0
 
 

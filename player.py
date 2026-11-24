@@ -33,7 +33,7 @@ from protocol import (
     TAG_RESULT,
     TAG_SHOT,
 )
-from strategy import RandomShotSelector
+from strategy import make_selector
 
 
 def _make_rng(rank: int, base_seed: Optional[int]) -> random.Random:
@@ -75,11 +75,12 @@ def run_player(
     rank: int,
     base_seed: Optional[int] = None,
     board_dir: Optional[str] = None,
+    strategy_name: str = "hunt",
 ) -> None:
     rng = _make_rng(rank, base_seed)
     own_board = _submit_board(comm, rank, rng, board_dir)
     enemy_board = new_board(ENEMY_UNKNOWN)
-    selector = RandomShotSelector(rng)
+    selector = make_selector(strategy_name, rng)
 
     ctrl_buf = array("i", [0, 0, 0, 0])
     status = MPI.Status()
