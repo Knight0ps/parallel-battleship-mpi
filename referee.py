@@ -25,6 +25,8 @@ from protocol import (
     TAG_BOARD_ACK,
     TAG_END,
     TAG_END_ACK,
+    TAG_PRINT_DONE,
+    TAG_PRINT_REQ,
     TAG_RESULT,
     TAG_SHOT,
     TAG_START,
@@ -199,12 +201,28 @@ def evaluate_shot(match: MatchState, shooter: int, shot_idx: int) -> Tuple[int, 
     return RES_HIT, "HIT", defender_slot.ships_afloat, False
 
 
-def _handle_shot(comm: MPI.Comm, match: MatchState, shooter: int, shot_idx: int, quiet: bool) -> None:
+def _request_board_snapshots(comm: MPI.Comm, match: MatchState) -> None:
+    """Grant an exclusive stdout token to each player in rank order to prevent interleaved lines."""
+    ack_buf = array("i", [0])
+    for p_rank in match.ranks:
+        _send_int(comm, match.turn_number, dest=p_rank, tag=TAG_PRINT_REQ)
+        comm.Recv([ack_buf, MPI.INT], source=p_rank, tag=TAG_PRINT_DONE)
+
+
+def _handle_shot(
+    comm: MPI.Comm,
+    match: MatchState,
+    shooter: int,
+    shot_idx: int,
+    quiet: bool,
+    print_interval: int,
+) -> None:
     if match.phase != "PLAY":
         return
 
     r0, r1 = match.ranks
     opponent_rank = r1 if shooter == r0 else r0
+    prev_turn = match.turn_number
     code, outcome, afloat, forfeited = evaluate_shot(match, shooter, shot_idx)
 
     if not quiet:
@@ -227,6 +245,13 @@ def _handle_shot(comm: MPI.Comm, match: MatchState, shooter: int, shot_idx: int,
         _finish_match(comm, match, winner_rank=shooter, quiet=quiet)
     elif forfeited:
         _finish_match(comm, match, winner_rank=opponent_rank, quiet=quiet)
+    elif (
+        not quiet
+        and print_interval > 0
+        and match.turn_number > prev_turn
+        and match.turn_number % print_interval == 0
+    ):
+        _request_board_snapshots(comm, match)
 
 
 def _print_summary(matches: List[MatchState], elapsed: float) -> None:
@@ -245,7 +270,12 @@ def _print_summary(matches: List[MatchState], elapsed: float) -> None:
     print(f"[Referee] Elapsed wall time: {elapsed:.6f} s", flush=True)
 
 
-def run_referee(comm: MPI.Comm, num_matches: int = 2, quiet: bool = False) -> float:
+def run_referee(
+    comm: MPI.Comm,
+    num_matches: int = 2,
+    quiet: bool = False,
+    print_interval: int = 20,
+) -> float:
     start_time = MPI.Wtime()
     matches = [build_match(idx) for idx in range(num_matches)]
     expected_acks = 2 * num_matches
@@ -266,7 +296,7 @@ def run_referee(comm: MPI.Comm, num_matches: int = 2, quiet: bool = False) -> fl
         if tag == TAG_BOARD:
             _handle_board(comm, match, sender, rx_buf, quiet)
         elif tag == TAG_SHOT:
-            _handle_shot(comm, match, sender, rx_buf[0], quiet)
+            _handle_shot(comm, match, sender, rx_buf[0], quiet, print_interval)
         elif tag == TAG_END_ACK:
             match.end_acks += 1
             total_acks += 1

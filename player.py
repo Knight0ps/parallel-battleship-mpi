@@ -11,6 +11,7 @@ from board import (
     ENEMY_HIT,
     ENEMY_MISS,
     ENEMY_UNKNOWN,
+    format_board,
     generate_random_board,
     load_board_file,
     new_board,
@@ -30,8 +31,11 @@ from protocol import (
     TAG_BOARD_ACK,
     TAG_END,
     TAG_END_ACK,
+    TAG_PRINT_DONE,
+    TAG_PRINT_REQ,
     TAG_RESULT,
     TAG_SHOT,
+    player_label,
 )
 from strategy import make_selector
 
@@ -122,6 +126,14 @@ def run_player(
         tag = status.Get_tag()
         if tag == TAG_END:
             break
+
+        if tag == TAG_PRINT_REQ:
+            turn_num = ctrl_buf[0]
+            hdr = f"[Rank {rank} / Player {player_label(rank)}] Own board at turn {turn_num}:"
+            print(format_board(own_board, hdr, is_enemy_view=False), flush=True)
+            done_buf = array("i", [rank])
+            comm.Send([done_buf, MPI.INT], dest=REFEREE_RANK, tag=TAG_PRINT_DONE)
+            continue
 
         if tag == TAG_RESULT:
             shooter, idx, code, _ = ctrl_buf

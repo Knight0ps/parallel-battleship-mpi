@@ -19,6 +19,12 @@ def parse_args() -> argparse.Namespace:
         default="hunt",
         help="Player target selection policy.",
     )
+    parser.add_argument(
+        "--print-interval",
+        type=int,
+        default=20,
+        help="Turns between serialized player board snapshots (0 disables snapshots).",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress per-turn referee output.")
     return parser.parse_args()
 
@@ -37,7 +43,7 @@ def main() -> int:
 
     args = parse_args()
     if rank == REFEREE_RANK:
-        run_referee(comm, num_matches=2, quiet=args.quiet)
+        run_referee(comm, num_matches=2, quiet=args.quiet, print_interval=args.print_interval)
     else:
         run_player(
             comm,
