@@ -25,6 +25,18 @@ def parse_args() -> argparse.Namespace:
         default=20,
         help="Turns between serialized player board snapshots (0 disables snapshots).",
     )
+    parser.add_argument(
+        "--fault-player",
+        type=int,
+        default=None,
+        help="Player rank configured to inject malformed boards and illegal moves.",
+    )
+    parser.add_argument(
+        "--fault-profile",
+        choices=("mixed", "bad-boards"),
+        default="mixed",
+        help="Fault injection pattern for --fault-player.",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress per-turn referee output.")
     return parser.parse_args()
 
@@ -45,12 +57,14 @@ def main() -> int:
     if rank == REFEREE_RANK:
         run_referee(comm, num_matches=2, quiet=args.quiet, print_interval=args.print_interval)
     else:
+        profile = args.fault_profile if args.fault_player == rank else None
         run_player(
             comm,
             rank,
             base_seed=args.seed,
             board_dir=args.board_dir,
             strategy_name=args.strategy,
+            fault_profile=profile,
         )
     return 0
 

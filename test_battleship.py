@@ -28,6 +28,7 @@ from protocol import (
     cell_index,
 )
 from referee import MatchState, build_match, evaluate_shot
+from player import build_faulty_board, verify_defender_shot
 from strategy import HuntTargetSelector, RandomShotSelector, orthogonal_neighbors
 
 
@@ -301,6 +302,33 @@ class StrategyEdgeAndTargetTests(unittest.TestCase):
         avg_hunt = simulate_solo(HuntTargetSelector)
         avg_rand = simulate_solo(RandomShotSelector)
         self.assertLess(avg_hunt, avg_rand - 40.0)
+
+
+class DefenderVerificationAndFaultBoardTests(unittest.TestCase):
+    def test_faulty_board_variants_are_all_rejected(self) -> None:
+        rng = random.Random(123)
+        for variant in (0, 1, 2):
+            bad = build_faulty_board(rng, variant)
+            ok, _, _ = validate_board(bad)
+            self.assertFalse(ok, msg=f"variant {variant} unexpectedly passed")
+
+    def test_defender_verifier_tracks_hits_sinks_and_completion(self) -> None:
+        b = build_reference_board()
+        _, _, lengths = validate_board(b)
+        rem = array("i", lengths)
+        afloat = NUM_SHIPS
+
+        # Empty water check
+        code, afloat = verify_defender_shot(b, rem, afloat, cell_index(14, 14))
+        self.assertEqual(RES_MISS, code)
+        self.assertEqual(12, afloat)
+
+        # Hit and sink Patrol boat #12 at row 11, cols 0..1
+        code, afloat = verify_defender_shot(b, rem, afloat, cell_index(11, 0))
+        self.assertEqual(RES_HIT, code)
+        code, afloat = verify_defender_shot(b, rem, afloat, cell_index(11, 1))
+        self.assertEqual(RES_SUNK, code)
+        self.assertEqual(11, afloat)
 
 
 if __name__ == "__main__":

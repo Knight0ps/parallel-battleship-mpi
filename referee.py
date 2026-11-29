@@ -25,6 +25,7 @@ from protocol import (
     TAG_BOARD_ACK,
     TAG_END,
     TAG_END_ACK,
+    TAG_OBJECTION,
     TAG_PRINT_DONE,
     TAG_PRINT_REQ,
     TAG_RESULT,
@@ -63,6 +64,7 @@ class MatchState:
     turn_number: int = 0
     winner_rank: int = 0
     end_acks: int = 0
+    objections: int = 0
 
 
 def build_match(match_idx: int) -> MatchState:
@@ -254,6 +256,19 @@ def _handle_shot(
         _request_board_snapshots(comm, match)
 
 
+def _handle_objection(match: MatchState, pkt: array, quiet: bool) -> None:
+    defender_rank, idx, ref_code, expected_code = pkt[0], pkt[1], pkt[2], pkt[3]
+    match.objections += 1
+    if not quiet:
+        coord = f"{cell_coords(idx)}" if 0 <= idx < BOARD_CELLS else f"({idx})"
+        print(
+            f"[Referee] Match {match.match_idx + 1} ({match.banner}) | "
+            f"OBJECTION from Rank {defender_rank} at {coord}: "
+            f"referee={ref_code}, defender={expected_code}",
+            flush=True,
+        )
+
+
 def _print_summary(matches: List[MatchState], elapsed: float) -> None:
     print("\n[Referee] Match Summary", flush=True)
     for match in matches:
@@ -297,6 +312,8 @@ def run_referee(
             _handle_board(comm, match, sender, rx_buf, quiet)
         elif tag == TAG_SHOT:
             _handle_shot(comm, match, sender, rx_buf[0], quiet, print_interval)
+        elif tag == TAG_OBJECTION:
+            _handle_objection(match, rx_buf, quiet)
         elif tag == TAG_END_ACK:
             match.end_acks += 1
             total_acks += 1
