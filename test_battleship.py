@@ -11,7 +11,17 @@ import mpi4py
 mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False
 
-from board import ENEMY_HIT, ENEMY_MISS, ENEMY_UNKNOWN, generate_random_board, load_board_file, new_board, validate_board
+from board import (
+    ENEMY_HIT,
+    ENEMY_MISS,
+    ENEMY_UNKNOWN,
+    generate_random_board,
+    load_board_file,
+    new_board,
+    validate_board,
+    validate_board_threaded,
+    validate_boards_batch,
+)
 from protocol import (
     BOARD_CELLS,
     BOARD_SIDE,
@@ -329,6 +339,24 @@ class DefenderVerificationAndFaultBoardTests(unittest.TestCase):
         code, afloat = verify_defender_shot(b, rem, afloat, cell_index(11, 1))
         self.assertEqual(RES_SUNK, code)
         self.assertEqual(11, afloat)
+
+    def test_threaded_board_validator_matches_single_threaded_results(self) -> None:
+        rng = random.Random(77)
+        valid_boards = [generate_random_board(rng) for _ in range(8)]
+        invalid_boards = [build_faulty_board(rng, i % 3) for i in range(4)]
+
+        for threads in (1, 2, 4):
+            for vb in valid_boards:
+                ok, reason, lengths = validate_board_threaded(vb, num_threads=threads)
+                self.assertTrue(ok, msg=reason)
+                self.assertEqual(TOTAL_SHIP_CELLS, sum(lengths))
+            for ib in invalid_boards:
+                ok, _, _ = validate_board_threaded(ib, num_threads=threads)
+                self.assertFalse(ok)
+
+            batch = validate_boards_batch(valid_boards + invalid_boards, num_threads=threads)
+            self.assertEqual(8, sum(1 for ok, _, _ in batch if ok))
+            self.assertEqual(4, sum(1 for ok, _, _ in batch if not ok))
 
 
 if __name__ == "__main__":

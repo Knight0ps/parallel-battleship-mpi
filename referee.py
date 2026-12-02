@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 from mpi4py import MPI
 
-from board import new_board, validate_board
+from board import new_board, validate_board, validate_board_threaded
 from protocol import (
     ACK_ACCEPTED,
     ACK_REJECTED,
@@ -122,12 +122,22 @@ def _maybe_advance_after_placement(comm: MPI.Comm, match: MatchState, quiet: boo
     _send_int(comm, 0, dest=r1, tag=TAG_START)
 
 
-def _handle_board(comm: MPI.Comm, match: MatchState, sender: int, incoming: array, quiet: bool) -> None:
+def _handle_board(
+    comm: MPI.Comm,
+    match: MatchState,
+    sender: int,
+    incoming: array,
+    quiet: bool,
+    validator_threads: int = 1,
+) -> None:
     slot = match.slots[sender]
     if match.phase != "PLACEMENT" or slot.board_ready or slot.disqualified:
         return
 
-    ok, reason, lengths = validate_board(incoming)
+    if validator_threads > 1:
+        ok, reason, lengths = validate_board_threaded(incoming, validator_threads)
+    else:
+        ok, reason, lengths = validate_board(incoming)
     if ok:
         slot.board = array("i", incoming)
         slot.targeted = new_board()
@@ -269,7 +279,26 @@ def _handle_objection(match: MatchState, pkt: array, quiet: bool) -> None:
         )
 
 
-def _print_summary(matches: List[MatchState], elapsed: float) -> None:
+def _collect_statistics(comm: MPI.Comm) -> Tuple[array, array]:
+    """Aggregate global totals and per-rank metrics via MPI_Reduce and MPI_Gather."""
+    world_size = comm.Get_size()
+    local_totals = array("i", [0, 0, 0, 0])
+    global_totals = array("i", [0, 0, 0, 0])
+    comm.Reduce([local_totals, MPI.INT], [global_totals, MPI.INT], op=MPI.SUM, root=0)
+
+    local_row = array("i", [0, 0, 0, 0])
+    gathered = array("i", [0] * (4 * world_size))
+    comm.Gather([local_row, MPI.INT], [gathered, MPI.INT], root=0)
+    return global_totals, gathered
+
+
+def _print_summary(
+    matches: List[MatchState],
+    global_totals: array,
+    gathered: array,
+    world_size: int,
+    elapsed: float,
+) -> None:
     print("\n[Referee] Match Summary", flush=True)
     for match in matches:
         r0, r1 = match.ranks
@@ -282,6 +311,23 @@ def _print_summary(matches: List[MatchState], elapsed: float) -> None:
             f"Rank {r1}: {s1.hits_landed}/{s1.shots_fired} hits",
             flush=True,
         )
+
+    total_shots, total_hits, bad_boards, bad_shots = global_totals
+    hit_rate = (100.0 * total_hits / total_shots) if total_shots > 0 else 0.0
+    print(
+        f"[Referee] Collective Stats | Total shots: {total_shots} | "
+        f"Total hits: {total_hits} ({hit_rate:.1f}%) | "
+        f"Rejected boards: {bad_boards} | Invalid shots: {bad_shots}",
+        flush=True,
+    )
+    for r in range(1, world_size):
+        base = 4 * r
+        p_rank, shots, hits, afloat = gathered[base], gathered[base + 1], gathered[base + 2], gathered[base + 3]
+        acc = (100.0 * hits / shots) if shots > 0 else 0.0
+        print(
+            f"  Rank {p_rank} -> shots: {shots:3d}, hits: {hits:2d} ({acc:5.1f}%), ships afloat: {afloat:2d}",
+            flush=True,
+        )
     print(f"[Referee] Elapsed wall time: {elapsed:.6f} s", flush=True)
 
 
@@ -290,6 +336,7 @@ def run_referee(
     num_matches: int = 2,
     quiet: bool = False,
     print_interval: int = 20,
+    validator_threads: int = 1,
 ) -> float:
     start_time = MPI.Wtime()
     matches = [build_match(idx) for idx in range(num_matches)]
@@ -309,7 +356,7 @@ def run_referee(
 
         match = matches[match_id_for_rank(sender)]
         if tag == TAG_BOARD:
-            _handle_board(comm, match, sender, rx_buf, quiet)
+            _handle_board(comm, match, sender, rx_buf, quiet, validator_threads)
         elif tag == TAG_SHOT:
             _handle_shot(comm, match, sender, rx_buf[0], quiet, print_interval)
         elif tag == TAG_OBJECTION:
@@ -318,7 +365,8 @@ def run_referee(
             match.end_acks += 1
             total_acks += 1
 
+    global_totals, gathered = _collect_statistics(comm)
     elapsed = MPI.Wtime() - start_time
     if not quiet:
-        _print_summary(matches, elapsed)
+        _print_summary(matches, global_totals, gathered, comm.Get_size(), elapsed)
     return elapsed
