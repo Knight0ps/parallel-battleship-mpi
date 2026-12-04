@@ -1,0 +1,6 @@
+# Open MPI hostfile for two networked machines.
+# Replace hostnames or IP addresses with your two lab nodes.
+# Host 1 runs Rank 0 (Referee), Rank 1 (Player A), and Rank 3 (Player C).
+# Host 2 runs Rank 2 (Player B) and Rank 4 (Player D).
+host1 slots=3
+host2 slots=2

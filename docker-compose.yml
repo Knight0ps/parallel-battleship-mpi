@@ -1,0 +1,27 @@
+services:
+  node1:
+    build:
+      context: ./docker
+    image: mpi-battleship-node:local
+    hostname: node1
+    container_name: mpi-battleship-node1
+    volumes:
+      - ./:/workspace
+    networks:
+      - mpi-net
+
+  node2:
+    image: mpi-battleship-node:local
+    pull_policy: never
+    depends_on:
+      - node1
+    hostname: node2
+    container_name: mpi-battleship-node2
+    volumes:
+      - ./:/workspace
+    networks:
+      - mpi-net
+
+networks:
+  mpi-net:
+    driver: bridge

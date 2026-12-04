@@ -1,0 +1,7 @@
+# Open MPI rankfile pinning players A and C to host1 and players B and D to host2.
+# For a dedicated third referee machine, change rank 0 to host0 slot=0.
+rank 0=host1 slot=0
+rank 1=host1 slot=1
+rank 2=host2 slot=0
+rank 3=host1 slot=2
+rank 4=host2 slot=1
